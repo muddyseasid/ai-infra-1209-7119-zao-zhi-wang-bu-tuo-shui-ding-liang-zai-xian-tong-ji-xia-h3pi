@@ -12,11 +12,16 @@ from urllib.parse import urlparse
 from paper_pulp_feats.grammage_schema_bridge.dag_compiler import FeatureGraphCycleError
 from paper_pulp_feats.paper_feat_vault.vault_store import StaleVersionError, VersionNotFoundError
 from paper_pulp_feats.pulp_workflow import PulpFeatureWorkspace
+from paper_pulp_feats.reel_batch_pack.adaptive_scheduler import SchedulerLimits
+from paper_pulp_feats.reel_batch_pack.streaming_packer import ContractEpochError
 
 ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Service liveness and active contract version"},
     {"method": "GET", "path": "/routes", "summary": "Available HTTP JSON API routes"},
     {"method": "POST", "path": "/api/pulp/extract", "summary": "Causal stream guard, Welford stats, and batch-invariant packing"},
+    {"method": "POST", "path": "/api/pulp/stream/session", "summary": "Open a contract-epoch-bound streaming pack session"},
+    {"method": "POST", "path": "/api/pulp/stream/ingest", "summary": "Ingest an out-of-order batch fragment with empty slots"},
+    {"method": "POST", "path": "/api/pulp/stream/flush", "summary": "Scheduler-driven flush of due reel features"},
     {"method": "POST", "path": "/api/pulp/bridge", "summary": "Multi-generation schema bridge and DAG evaluation"},
     {"method": "POST", "path": "/api/pulp/fallback", "summary": "Three-tier scanner outage priority arbitration"},
     {"method": "GET", "path": "/api/contract/state", "summary": "Active contract state, version log, and cache status"},
@@ -57,6 +62,16 @@ class PulpRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _require_stream_session(self, body: dict[str, Any]):
+        session_id = body.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise PulpHttpError(HTTPStatus.BAD_REQUEST, "MISSING_SESSION_ID", "'session_id' is required")
+        registry = getattr(self.server, "stream_sessions", {})
+        session = registry.get(session_id)
+        if session is None:
+            raise PulpHttpError(HTTPStatus.BAD_REQUEST, "UNKNOWN_SESSION", f"Unknown or expired session: {session_id}")
+        return session
 
     def _read_json_body(self) -> dict[str, Any]:
         length_header = self.headers.get("Content-Length")
@@ -134,6 +149,54 @@ class PulpRequestHandler(BaseHTTPRequestHandler):
                     drop_events_with_future_labels=drop_flagged,
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/pulp/stream/session":
+                limits_blob = body.get("limits")
+                limits = SchedulerLimits(**limits_blob) if isinstance(limits_blob, dict) else None
+                session = self.workspace.open_feature_stream(limits=limits)
+                session_id = self.server.register_stream_session(session)  # type: ignore[attr-defined]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "session_id": session_id,
+                        "contract_version": session.contract_version,
+                        "config_hash": session.config_hash,
+                        "metrics": session.metrics(),
+                    },
+                )
+                return
+
+            if path == "/api/pulp/stream/ingest":
+                session = self._require_stream_session(body)
+                events = body.get("events")
+                decision_ts = body.get("decision_ts")
+                if not isinstance(events, list):
+                    raise PulpHttpError(HTTPStatus.BAD_REQUEST, "INVALID_EVENTS", "'events' must be a list")
+                if not isinstance(decision_ts, str) or not decision_ts.strip():
+                    raise PulpHttpError(HTTPStatus.BAD_REQUEST, "MISSING_DECISION_TS", "'decision_ts' is required")
+                batch_seq = body.get("batch_seq")
+                if batch_seq is not None and not isinstance(batch_seq, int):
+                    raise PulpHttpError(HTTPStatus.BAD_REQUEST, "INVALID_BATCH_SEQ", "'batch_seq' must be an integer")
+                drop_flagged = bool(body.get("drop_events_with_future_labels", False))
+                report = session.ingest_fragment(
+                    events,
+                    decision_ts,
+                    batch_seq=batch_seq,
+                    drop_events_with_future_labels=drop_flagged,
+                )
+                if body.get("mark_complete"):
+                    complete_ids = body["mark_complete"]
+                    if not isinstance(complete_ids, list):
+                        raise PulpHttpError(HTTPStatus.BAD_REQUEST, "INVALID_MARK_COMPLETE", "'mark_complete' must be a list")
+                    session.mark_reels_complete([str(rid) for rid in complete_ids])
+                self._send_json(HTTPStatus.OK, {"ingest": report, "metrics": session.metrics()})
+                return
+
+            if path == "/api/pulp/stream/flush":
+                session = self._require_stream_session(body)
+                idle = bool(body.get("idle", False))
+                self._send_json(HTTPStatus.OK, session.flush_due(idle=idle))
                 return
 
             if path == "/api/pulp/bridge":
@@ -246,6 +309,19 @@ class PulpRequestHandler(BaseHTTPRequestHandler):
             )
         except VersionNotFoundError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "VERSION_NOT_FOUND"})
+        except ContractEpochError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": str(exc),
+                    "code": "CONTRACT_EPOCH_MISMATCH",
+                    "reel_id": exc.reel_id,
+                    "expected_version": exc.expected_version,
+                    "expected_config_hash": exc.expected_hash,
+                    "actual_version": exc.actual_version,
+                    "actual_config_hash": exc.actual_hash,
+                },
+            )
         except (ValueError, TypeError, KeyError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "INVALID_REQUEST"})
 
@@ -256,9 +332,19 @@ def create_server(
     workspace: PulpFeatureWorkspace | None = None,
 ) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer bound to a PulpFeatureWorkspace."""
+    import uuid
+
     ws = workspace or PulpFeatureWorkspace()
     server = ThreadingHTTPServer((host, port), PulpRequestHandler)
     server.workspace = ws  # type: ignore[attr-defined]
+    server.stream_sessions = {}  # type: ignore[attr-defined]
+
+    def register_stream_session(session: Any) -> str:
+        session_id = uuid.uuid4().hex
+        server.stream_sessions[session_id] = session  # type: ignore[attr-defined]
+        return session_id
+
+    server.register_stream_session = register_stream_session  # type: ignore[attr-defined]
     return server
 
 

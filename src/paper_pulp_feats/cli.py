@@ -61,6 +61,8 @@ def _build_parser() -> argparse.ArgumentParser:
     probe_p.add_argument("--prob-threshold", type=float, default=0.5)
     probe_p.add_argument("--psi-threshold", type=float, default=0.25)
 
+    sub.add_parser("bench", help="Run one-long + hundred-short replay memory/latency benchmark")
+
     return parser
 
 
@@ -135,6 +137,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 psi_alert_threshold=args.psi_threshold,
             )
             _print_json(res)
+            return 0
+
+        if args.command == "bench":
+            import importlib.util
+
+            bench_path = Path(__file__).resolve().parents[2] / "benchmarks" / "bench_replay.py"
+            spec = importlib.util.spec_from_file_location("bench_replay", bench_path)
+            if spec is None or spec.loader is None:
+                raise FileNotFoundError(f"Benchmark script not found: {bench_path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.main()
             return 0
 
     except (ValueError, KeyError, FileNotFoundError, StaleVersionError, VersionNotFoundError) as exc:

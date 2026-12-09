@@ -53,6 +53,10 @@
 - 每个卷号序列 $(X^{(b)}, M^{(b)})$ 携带二值有效掩码 $M^{(b)}_t \in \{0, 1\}$ 与单卷锁定归一化基准，严禁跨卷共享均值/方差。
 - 掩码归约特征 $\bar{x}^{(b)} = \frac{\sum_t M^{(b)}_t x^{(b)}_t}{\max(\sum_t M^{(b)}_t, 1)}$。
 - **不变性容限**：`batch=1` 逐卷输出与混长短/缺失通道 `batch=N` 输出最大逐元素绝对误差 `atol < 1e-6`。
+- **跨批流式归约**：卷号可被切分至任意乱序分批（`batch_seq` 不要求连续或有序），批内允许 `null` 空槽；每卷维护 5 通道在线 Welford 累加器，分片经 Chan 并行公式合并，收齐后特征与整卷单算逐元素一致（实现保证 `atol < 1e-12`）。同 `(reel_id, event_ts)` 重投递按首次报文幂等去重。
+- **有界内存**：归约态为每卷 O(通道数) 标量，不再分配 `O(卷数 × 最长卷长度)` 的 padding 矩阵；空槽与掩码位不产生浮点存储。
+- **契约纪元绑定**：每个流式会话在打开时快照 `(contract_version, config_hash)`；纪元不匹配的分片（含回滚后仍盖旧版本的生产者）必须拒绝并返回 `CONTRACT_EPOCH_MISMATCH`，刷新后仅按当前生效（可能为回滚恢复）版本产出特征。
+- **系统自适应拼批**：拼批/冲刷时机由系统调度器依据有界预算决定，调用方不得指定固定批长。触发优先级：显式收卷 > 内存压力/长短悬殊（先冲刷最大卷）> 开卷槽位预算 > 等待批数预算 > 空闲排空；允许跨克重拼批但保持单卷统计隔离。
 
 ### 2.5 漂移 PSI 与离线分类评估 (`sheet_drift_eval`)
 - PSI：对每个分箱 $k$ 取平滑比例 $p_k = \max(p_{k,\text{ref}}, \varepsilon)$ 与 $q_k = \max(q_{k,\text{cur}}, \varepsilon)$（$\varepsilon = 10^{-6}$），$\text{PSI} = \sum_k (q_k - p_k)\ln(q_k / p_k)$。
@@ -61,4 +65,27 @@
 ## 3. 版本并发控制与审计链契约
 - SQLite `PRAGMA journal_mode=WAL` + `BEGIN IMMEDIATE` 事务内校验 `expected_version == active_version`；不匹配则返回陈旧版本冲突错误并回滚。
 - 每次发版/回滚计算规范化 JSON 的 SHA-256 作为 `config_hash`，广播失效 `grammage_schema_bridge`、`scanner_outage_mux`、`mill_feat_audit` 三个下游缓存。
-- HTTP 非法请求（非法 JSON、缺字段、成环 DAG、非法时间戳、未知路径）统一返回 HTTP `400` JSON 错误体 `{"error": "...", "code": "..."}`；乐观锁版本冲突返回 HTTP `409` JSON 错误体（同时附带 `current_version`）。
+- 流式拼批会话以打开时刻的 `(active_version, config_hash)` 为纪元；会话内分片若携带异纪元版本号，服务端返回 HTTP `409`、错误码 `CONTRACT_EPOCH_MISMATCH`（含期望/实际版本与哈希），不写入任何累加器。回滚后调用 `refresh` 重新绑定恢复版本，后续批次特征全部归属恢复版本。
+- HTTP 非法请求（非法 JSON、缺字段、成环 DAG、非法时间戳、未知路径/未知流式会话）统一返回 HTTP `400` JSON 错误体 `{"error": "...", "code": "..."}`；乐观锁版本冲突与契约纪元冲突返回 HTTP `409` JSON 错误体（同时附带 `current_version` 或期望/实际纪元字段）。
+
+## 4. 流式拼批 HTTP 端点
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/api/pulp/stream/session` | 按当前生效契约打开纪元绑定的流式会话，返回 `session_id` 与初始调度指标 |
+| `POST` | `/api/pulp/stream/ingest` | 摄入一个乱序分批，`events` 内允许 `null` 空槽，可选 `batch_seq`、`mark_complete` |
+| `POST` | `/api/pulp/stream/flush` | 触发一次系统调度判定并冲刷到期卷特征（`idle=true` 排空全部开卷） |
+
+### 4.1 自适应调度预算 (`SchedulerLimits`)
+| 字段 | 默认 | 语义 |
+|---|---|---|
+| `max_pending_frames` | 4096 | 全部开卷保留帧的硬上限，超限触发内存压力冲刷 |
+| `max_open_reels` | 64 | 并发开卷数硬上限，超限按最老卷优先冲刷 |
+| `max_reel_wait_batches` | 16 | 单卷跨批等待上限，封顶尾时延 |
+| `target_batch_reels` | 8 | 每次冲刷的软目标卷数 |
+| `max_fragment_imbalance` | 8.0 | 最长/最短开卷帧比例阈值，超阈值优先拆出长卷 |
+
+### 4.2 一长百短回放性能契约
+在 1 个 8000 帧长卷 + 100 个 4 帧短卷的确定性回放下，流式路径相对旧版 padding + 双倍奇偶校验路径：
+- 峰值保留特征单元数 ≤ 旧版 1/2（实测约 1/100）；
+- 端到端归约时延中位数 ≤ 旧版 1/2（实测约 1/3）；
+- 每卷特征与整卷单算最大绝对误差为 0。基准脚本：`benchmarks/bench_replay.py`。

@@ -1,59 +1,43 @@
-"""Batch-invariant masked pooling and per-reel normalization for mixed-length batches."""
+"""Batch-invariant masked pooling and per-reel normalization for mixed-length batches.
+
+The packing path reduces each reel through online per-channel Welford
+accumulators instead of materializing an ``O(reels * target_len)`` padded
+matrix. Output values and status codes remain identical to the historical
+padding implementation, so batch=1 and batch=N inference stay bit-compatible.
+"""
 
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
-PACKED_CHANNELS: tuple[str, ...] = (
-    "headbox_consistency_pct",
-    "vacuum_box_kpa",
-    "nip_line_pressure_kn_m",
-    "sheet_dryness_pct",
-    "wire_speed_m_min",
-)
+from .channels import CHANNEL_REFERENCE_STATS, PACKED_CHANNELS, sigmoid
+from .streaming_packer import ReelStreamingPacker
+from .types import ReelInferenceVector
 
-CHANNEL_REFERENCE_STATS: dict[str, tuple[float, float]] = {
-    "headbox_consistency_pct": (0.85, 0.18),
-    "vacuum_box_kpa": (-28.0, 8.5),
-    "nip_line_pressure_kn_m": (65.0, 18.0),
-    "sheet_dryness_pct": (42.0, 4.5),
-    "wire_speed_m_min": (880.0, 220.0),
-}
-
-
-@dataclass(frozen=True)
-class ReelInferenceVector:
-    """Batch-invariant feature vector and risk score for a single paper reel."""
-
-    reel_id: str
-    valid_steps: int
-    padded_steps: int
-    channel_means: dict[str, float]
-    channel_stds: dict[str, float]
-    normalized_means: dict[str, float]
-    break_risk_logit: float
-    break_risk_prob: float
-    status: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+__all__ = [
+    "PACKED_CHANNELS",
+    "CHANNEL_REFERENCE_STATS",
+    "ReelInferenceVector",
+    "compute_reel_inference_vector",
+    "pack_and_infer_batch",
+    "verify_batch_invariance",
+]
 
 
 def _sigmoid(x: float) -> float:
-    if x >= 0.0:
-        z = math.exp(-min(x, 60.0))
-        return 1.0 / (1.0 + z)
-    z = math.exp(max(x, -60.0))
-    return z / (1.0 + z)
+    return sigmoid(x)
 
 
 def _pad_reel_frames(
     frames: Sequence[Mapping[str, Any]],
     target_len: int,
 ) -> tuple[list[dict[str, float]], list[int]]:
-    """Pad variable-length frame sequence with sentinel zeros and explicit valid_mask."""
+    """Pad variable-length frame sequence with sentinel zeros and explicit valid_mask.
+
+    Retained for API compatibility; the hot packing path no longer allocates
+    these padded matrices.
+    """
     padded_rows: list[dict[str, float]] = []
     mask: list[int] = []
     for idx in range(target_len):
@@ -159,22 +143,74 @@ def compute_reel_inference_vector(
     )
 
 
+def _reduce_reel_streaming(
+    reel_id: str,
+    frames: Sequence[Mapping[str, Any]],
+    target_len: int,
+    eps: float,
+) -> ReelInferenceVector:
+    """Streaming online reduction; preserves the historical padded_steps semantics."""
+    if not frames:
+        zeros = {ch: 0.0 for ch in PACKED_CHANNELS}
+        return ReelInferenceVector(
+            reel_id=reel_id,
+            valid_steps=0,
+            padded_steps=target_len,
+            channel_means=dict(zeros),
+            channel_stds=dict(zeros),
+            normalized_means=dict(zeros),
+            break_risk_logit=0.0,
+            break_risk_prob=0.5,
+            status="EMPTY_REEL_ALL_MASKED",
+        )
+    packer = ReelStreamingPacker(
+        contract_version=0,
+        config_hash="stateless-pack",
+        eps=eps,
+    )
+    # Frames may omit reel_id (the tuple carries it); inject it so the
+    # streaming packer groups every frame under the expected reel.
+    stamped = [{"reel_id": reel_id, **frame} for frame in frames]
+    packer.ingest_batch(stamped, batch_seq=None)
+    state = packer.get_state(reel_id)
+    assert state is not None
+    # Historical padded_steps = target_len slots minus valid positions (masked
+    # in-sequence frames plus tail padding all count as non-valid slots).
+    padded_steps = max(target_len, len(frames)) - state.valid_steps
+    vector = packer.finalize_reel(reel_id)
+    return ReelInferenceVector(
+        reel_id=vector.reel_id,
+        valid_steps=vector.valid_steps,
+        padded_steps=padded_steps,
+        channel_means=vector.channel_means,
+        channel_stds=vector.channel_stds,
+        normalized_means=vector.normalized_means,
+        break_risk_logit=vector.break_risk_logit,
+        break_risk_prob=vector.break_risk_prob,
+        status=vector.status,
+    )
+
+
 def pack_and_infer_batch(
     reel_sequences: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
     *,
     pad_to_len: int | None = None,
     eps: float = 1e-8,
 ) -> list[ReelInferenceVector]:
-    """Pack variable-length reel sequences into a padded batch and infer each reel independently."""
+    """Pack variable-length reel sequences and infer each reel independently.
+
+    Frames are reduced once via streaming Welford accumulators; no padded
+    matrix is allocated, so memory is O(valid frames) rather than
+    O(reels * max_len).
+    """
     if not reel_sequences:
         return []
     max_len = max((len(frames) for _, frames in reel_sequences), default=0)
     target_len = max(max_len, pad_to_len or 0)
-    results: list[ReelInferenceVector] = []
-    for reel_id, frames in reel_sequences:
-        padded_rows, mask = _pad_reel_frames(frames, target_len)
-        results.append(compute_reel_inference_vector(reel_id, padded_rows, mask, eps=eps))
-    return results
+    return [
+        _reduce_reel_streaming(reel_id, frames, target_len, eps)
+        for reel_id, frames in reel_sequences
+    ]
 
 
 def verify_batch_invariance(

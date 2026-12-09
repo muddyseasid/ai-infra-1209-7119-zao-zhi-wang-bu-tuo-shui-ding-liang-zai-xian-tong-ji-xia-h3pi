@@ -19,6 +19,8 @@ from paper_pulp_feats.paper_feat_vault.service import PaperFeatVaultService
 from paper_pulp_feats.pulp_stream_guard.service import PulpStreamGuardService
 from paper_pulp_feats.pulp_wal_db import PulpWalDatabase
 from paper_pulp_feats.reel_batch_pack.service import ReelBatchPackService
+from paper_pulp_feats.reel_batch_pack.adaptive_scheduler import SchedulerLimits
+from paper_pulp_feats.reel_batch_pack.streaming_packer import ContractEpochError
 from paper_pulp_feats.scanner_outage_mux.service import (
     OutageMuxCache,
     ScannerOutageMuxService,
@@ -114,12 +116,29 @@ class PulpFeatureWorkspace:
             pad_to_len=pad_to_len,
             verify_parity=True,
         )
+        state = self.vault_service.get_state()
         return {
             "decision_ts": decision_ts,
+            "contract_version": state.active_version,
+            "config_hash": state.config_hash,
             "guarded_stream": guarded.to_dict(),
             "welford_stats": welford_stats.to_dict(),
             "batch_pack": packed.to_dict(),
         }
+
+    def open_feature_stream(
+        self,
+        *,
+        limits: SchedulerLimits | None = None,
+    ) -> "StreamingFeatureSession":
+        """Open a contract-epoch-bound streaming session for cross-batch reels."""
+        state = self.vault_service.get_state()
+        return StreamingFeatureSession(
+            workspace=self,
+            contract_version=state.active_version,
+            config_hash=state.config_hash,
+            limits=limits,
+        )
 
     def bridge_frame(self, raw_frame: Mapping[str, Any], override_contract: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Bridge a feature frame using either the active vault contract or a supplied contract."""
@@ -383,3 +402,130 @@ class PulpFeatureWorkspace:
             "empty_positive_drift_eval": drift_degraded,
             "audit_export_fallback": export_fallback,
         }
+
+
+class StreamingFeatureSession:
+    """Contract-epoch-bound streaming session for cross-batch reel reduction.
+
+    Each session snapshots the active contract ``(version, config_hash)`` at
+    open time. Ingested fragments are causally filtered first, then reduced into
+    per-reel online accumulators. If the contract is published or rolled back
+    while the session is open:
+
+    * fragments stamped with a mismatched epoch are rejected with
+      :class:`ContractEpochError` (rollback safety), and
+    * :meth:`refresh_epoch` re-binds the session to the restored version so
+      subsequent batches produce features matching the recovered contract.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace: PulpFeatureWorkspace,
+        contract_version: int,
+        config_hash: str,
+        limits: SchedulerLimits | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.session = workspace.batch_service.open_stream(
+            contract_version=contract_version,
+            config_hash=config_hash,
+            limits=limits,
+        )
+        # Track the highest epoch this session has observed so a v1 -> v2 -> v1
+        # sequence is correctly recognized as a rollback even after re-binding.
+        self._observed_version = contract_version
+        self.rejected_epoch_events: list[dict[str, Any]] = []
+
+    @property
+    def contract_version(self) -> int:
+        return self.session.contract_version
+
+    @property
+    def config_hash(self) -> str:
+        return self.session.config_hash
+
+    def ingest_fragment(
+        self,
+        raw_events: Sequence[Mapping[str, Any] | None],
+        decision_ts: str,
+        *,
+        batch_seq: int | None = None,
+        drop_events_with_future_labels: bool = False,
+    ) -> dict[str, Any]:
+        """Causally guard one out-of-order fragment and ingest its valid frames."""
+        # Empty slots (None) survive the guard but carry no telemetry.
+        non_empty = [ev for ev in raw_events if ev is not None]
+        guarded = self.workspace.stream_guard.guard_stream(
+            non_empty,
+            decision_ts,
+            drop_events_with_future_labels=drop_events_with_future_labels,
+        )
+        frames = [ev.to_dict() for ev in guarded.events]
+        empty_slots = sum(1 for ev in raw_events if ev is None)
+        report = self.session.ingest(frames, batch_seq=batch_seq)
+        report["empty_slots"] = report.get("empty_slots", 0) + empty_slots
+        report["quarantined"] = [q.to_dict() for q in guarded.quarantined]
+        report["bound_contract_version"] = self.contract_version
+        report["bound_config_hash"] = self.config_hash
+        return report
+
+    def mark_reels_complete(self, reel_ids: Sequence[str]) -> None:
+        self.session.mark_complete(list(reel_ids))
+
+    def flush_due(self, *, idle: bool = False) -> dict[str, Any]:
+        flush = self.session.flush_due(idle=idle)
+        payload = flush.to_dict()
+        payload["metrics"] = self.session.metrics()
+        return payload
+
+    def drain(self) -> dict[str, Any]:
+        return self.flush_due(idle=True)
+
+    def tracked_reel_ids(self) -> tuple[str, ...]:
+        return self.session.tracked_reel_ids()
+
+    def metrics(self) -> dict[str, Any]:
+        return self.session.metrics()
+
+    def refresh_epoch(self) -> dict[str, Any]:
+        """Re-bind the session to the currently active (possibly rolled-back) contract."""
+        state = self.workspace.vault_service.get_state()
+        previous_version = self.contract_version
+        previous_hash = self.config_hash
+        highest_known_version = max(record.version for record in state.versions)
+        # Rollback is proven when the version history contains a higher version
+        # than the currently active pointer (covers v1 -> v2 -> v1 even when
+        # this session did not ingest anything under v2).
+        rollback_detected = highest_known_version > state.active_version
+        self._observed_version = max(self._observed_version, highest_known_version)
+        self.session = self.workspace.batch_service.open_stream(
+            contract_version=state.active_version,
+            config_hash=state.config_hash,
+            limits=SchedulerLimits(**self.session.scheduler.limits.to_dict()),
+        )
+        return {
+            "previous_version": previous_version,
+            "previous_config_hash": previous_hash,
+            "active_version": state.active_version,
+            "active_config_hash": state.config_hash,
+            "highest_known_version": highest_known_version,
+            "rollback_detected": rollback_detected,
+            "epoch_changed": (
+                state.active_version != previous_version
+                or state.config_hash != previous_hash
+            ),
+        }
+
+    def assert_epoch_matches_active(self) -> None:
+        """Raise ContractEpochError if the session lags the vault's active contract."""
+        state = self.workspace.vault_service.get_state()
+        if (state.active_version, state.config_hash) != (
+            self.contract_version,
+            self.config_hash,
+        ):
+            raise ContractEpochError(
+                reel_id="<session>",
+                expected=(self.contract_version, self.config_hash),
+                actual=(state.active_version, state.config_hash),
+            )

@@ -10,7 +10,7 @@
 - `src/paper_pulp_feats/grammage_schema_bridge/`：多代抄造特征契约桥接、DAG 环检与拓扑执行、`config_hash` 绑定缓存
 - `src/paper_pulp_feats/wire_welford_stat/`：Welford 单趟在线均值方差归约与零方差除零保护
 - `src/paper_pulp_feats/scanner_outage_mux/`：定量/水分扫描架断连三级优先级兜底仲裁与顺序无关裁决
-- `src/paper_pulp_feats/reel_batch_pack/`：单卷与混长短/缺失卷拼批推理不变性特征打包
+- `src/paper_pulp_feats/reel_batch_pack/`：单卷与混长短/缺失卷拼批推理不变性、跨批乱序流式 Welford 归约、系统自适应拼批调度与契约纪元绑定
 - `src/paper_pulp_feats/paper_feat_vault/`：SQLite WAL `BEGIN IMMEDIATE` 乐观锁版本库与下游缓存失效广播
 - `src/paper_pulp_feats/mill_feat_audit/`：SHA-256 哈希链审计台账与原子 JSON 导出（含不可写路径降级）
 - `src/paper_pulp_feats/sheet_drift_eval/`：断纸预警特征 PSI 漂移与 Precision/Recall/PR-AUC 评估
@@ -36,6 +36,14 @@ PYTHONPATH=src python3 -m paper_pulp_feats.cli contract state
 PYTHONPATH=src python3 -m paper_pulp_feats.cli probe --input sample_data/sheet_drift_eval.json
 ```
 
+### 2.1 一长百短回放基准（峰值内存 / 尾时延减半验证）
+
+```bash
+PYTHONPATH=src python3 benchmarks/bench_replay.py
+```
+
+基准对比旧版 padding + 双倍奇偶校验路径与流式自适应冲刷路径，输出保留特征单元、`tracemalloc` 峰值字节、时延比值与正确性最大绝对误差。流式归约的正确性由 `tests/test_reel_stream_pack.py` 以 `atol=0` 断言守护。
+
 ### 3. 启动 HTTP 服务与 Docker Compose
 
 ```bash
@@ -52,6 +60,9 @@ curl -s http://127.0.0.1:19619/healthz
 | `GET` | `/healthz` | 服务健康状态与当前生效契约版本号 / `config_hash` |
 | `GET` | `/routes` | 全部可用 HTTP 路由清单 |
 | `POST` | `/api/pulp/extract` | 浆料流时间截断、Welford 统计与单卷/拼批特征提取 |
+| `POST` | `/api/pulp/stream/session` | 打开契约纪元绑定的跨批流式拼批会话 |
+| `POST` | `/api/pulp/stream/ingest` | 摄入乱序分批（允许 `null` 空槽、重试幂等去重） |
+| `POST` | `/api/pulp/stream/flush` | 系统自适应调度冲刷到期卷特征（支持空闲排空） |
 | `POST` | `/api/pulp/bridge` | 特征契约跨代桥接与 DAG 算子执行 |
 | `POST` | `/api/pulp/fallback` | 扫描架断连三级优先级兜底裁决 |
 | `GET` | `/api/contract/state` | 查询当前契约状态与历史版本 |

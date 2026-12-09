@@ -12,7 +12,7 @@
 | `grammage_schema_bridge` | 多代特征契约转换、DAG 环检与 `config_hash` 绑定缓存 | `POST /api/pulp/bridge` | `src/paper_pulp_feats/grammage_schema_bridge/` | `tests/test_grammage_schema_bridge.py` |
 | `wire_welford_stat` | 网部真空负压与干度单趟 Welford 稳健统计归约 | `POST /api/pulp/extract` | `src/paper_pulp_feats/wire_welford_stat/` | `tests/test_wire_welford_stat.py` |
 | `scanner_outage_mux` | 定量扫描架断连三级优先级兜底与顺序无关裁决 | `POST /api/pulp/fallback` | `src/paper_pulp_feats/scanner_outage_mux/` | `tests/test_scanner_outage_mux.py` |
-| `reel_batch_pack` | 单卷与混长短/缺失卷拼批特征打包及不变性核验 | `POST /api/pulp/extract` | `src/paper_pulp_feats/reel_batch_pack/` | `tests/test_reel_batch_pack.py` |
+| `reel_batch_pack` | 单卷/混长短/缺失卷拼批不变性、跨批乱序流式归约、系统自适应拼批调度与契约纪元绑定 | `POST /api/pulp/extract` / `/api/pulp/stream/*` | `src/paper_pulp_feats/reel_batch_pack/` | `tests/test_reel_batch_pack.py`、`tests/test_reel_stream_pack.py` |
 | `paper_feat_vault` | SQLite WAL `BEGIN IMMEDIATE` 乐观锁发版/回滚与缓存广播 | `CLI contract` / `POST /api/contract/publish` | `src/paper_pulp_feats/paper_feat_vault/` | `tests/test_paper_feat_vault.py` |
 | `mill_feat_audit` | SHA-256 哈希链审计台账与 `fsync + os.replace` 原子导出 | `GET /api/audit/chain` | `src/paper_pulp_feats/mill_feat_audit/` | `tests/test_mill_feat_audit.py` |
 | `sheet_drift_eval` | 断纸预警特征 PSI 漂移、Precision/Recall/PR-AUC 离线评估 | `CLI probe` / `POST /api/eval/drift` | `src/paper_pulp_feats/sheet_drift_eval/` | `tests/test_sheet_drift_eval.py` |
@@ -25,14 +25,19 @@
 | 大常数偏移真空度方差抵消与零方差 | `E[x^2]-E[x]^2` 产生负方差 `NaN`，常数传感器序列触发除零 | 单趟 Welford 在线中心化归约，`eps` 置于 `sqrt(var + eps)` 内部防护 | `src/paper_pulp_feats/wire_welford_stat/welford_kernel.py` | `tests/test_wire_welford_stat.py::TestWireWelfordStat::test_large_constant_offset_and_zero_variance` |
 | 扫描架断连多候选规则命中顺序敏感 | 随输入规则列表顺序覆写导致同一断连帧裁决结果漂移 | 统一按 `(tier_priority, -freshness_score, source_id)` 排序裁决并输出冲突审计 | `src/paper_pulp_feats/scanner_outage_mux/arbitrator.py` | `tests/test_scanner_outage_mux.py::TestScannerOutageMux::test_order_independent_priority_arbitration` |
 | 混长短与缺失卷拼批推理漂移 | 批内 Padding 均值污染单卷特征，造成 `batch=1` 与批处理结果偏差 | 锁定单卷归一化统计量并用显式 `valid_mask` 归约，误差控制在 `< 1e-6` | `src/paper_pulp_feats/reel_batch_pack/batch_packer.py` | `tests/test_reel_batch_pack.py::TestReelBatchPack::test_batch_invariance_under_mixed_padding` |
+| 纸卷跨批分片与乱序空槽 | 整卷必须一次收齐，跨批读数与整卷单算对不上，重试重复报文污染统计 | 每卷 5 通道在线 Welford 累加器 + Chan 分片合并，按 `(reel_id, event_ts)` 幂等去重，空槽零存储，收齐后逐元素一致 | `src/paper_pulp_feats/reel_batch_pack/streaming_packer.py` | `tests/test_reel_stream_pack.py::TestCrossBatchStreamingParity` |
+| 长短卷同批内存与时延膨胀 | padding 至最长卷产生 O(卷数×最长卷) 零值矩阵，奇偶校验双倍重算 | 流式标量归约消除 padding 矩阵，奇偶校验改为联合/独立归约单次对比；系统调度器按预算冲刷大卷 | `src/paper_pulp_feats/reel_batch_pack/adaptive_scheduler.py`、`benchmarks/bench_replay.py` | `tests/test_reel_stream_pack.py::TestOneLongHundredShortReplay` |
+| 回滚后旧纪元批次混入 | 发版/回滚并发时晚到批次按失效契约产出无法追溯的脱水特征 | 流式会话绑定 `(version, config_hash)` 纪元，异纪元分片拒绝（HTTP 409 `CONTRACT_EPOCH_MISMATCH`），刷新后仅按恢复版本产出 | `src/paper_pulp_feats/pulp_workflow.py::StreamingFeatureSession` | `tests/test_reel_stream_pack.py::TestContractEpochBinding` |
 | 并发发版与陈旧提交覆盖 | 晚到的旧版本写入请求覆写已激活的新契约版本 | SQLite `BEGIN IMMEDIATE` 事务内校验 `expected_version`，冲突立即拒绝并回滚 | `src/paper_pulp_feats/paper_feat_vault/vault_store.py` | `tests/test_paper_feat_vault.py::TestPaperFeatVault::test_stale_version_publish_rejected` |
 | 审计导出路径不可写与链篡改 | 只读挂载目录导出失败崩溃，或历史台账被静默修改 | 优先 `fsync + os.replace` 原子导出，不可写时降级至本地兜底目录并带原因码 | `src/paper_pulp_feats/mill_feat_audit/hash_ledger.py` | `tests/test_mill_feat_audit.py::TestMillFeatAudit::test_atomic_export_and_unwritable_fallback` |
 | 空正例与全负桶评估指标崩溃 | 离线测试集中无断纸正样本或预测全负时 Precision/Recall/PSI 除零 | 返回显式状态码与受控 `None`/平滑 PSI 桶值，保证评估报告结构完整 | `src/paper_pulp_feats/sheet_drift_eval/drift_metrics.py` | `tests/test_sheet_drift_eval.py::TestSheetDriftEval::test_empty_positives_and_all_negative_buckets` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`paper_feat_vault` 每次通过乐观锁推进或回滚版本时，均在同一个 SQLite WAL `BEGIN IMMEDIATE` 事务中更新 `active_contract_pointer` 与 `config_hash`，随后向 `grammage_schema_bridge`、`scanner_outage_mux`、`mill_feat_audit` 广播失效指令并写入 `invalidation_events`。
-- **批不变性与因果隔离**：单卷独立推理输出与任意长度组合拼批推理输出的差异始终 `< 1e-6`；修改决策时刻 `decision_ts` 之后的任意传感记录或后验检验标签，历史时刻特征帧逐字段保持不变。
-- **幂等与确定性重放**：基于相同输入数据与契约配置重复执行特征提取、扫描架兜底仲裁或漂移评估，在任意列表排序与并发顺序下产出完全一致的结果。
+- **批不变性与因果隔离**：单卷独立推理输出与任意长度组合拼批推理输出的差异始终 `< 1e-6`；流式跨批（乱序、空槽、重试去重）收齐后输出与整卷单算逐元素一致（实测差 0）；修改决策时刻 `decision_ts` 之后的任意传感记录或后验检验标签，历史时刻特征帧逐字段保持不变。
+- **纪元归属可追溯**：每个流式特征批次携带产出时的 `contract_version` 与 `config_hash`；回滚恢复后新会话经版本历史（最高版本号 > 当前指针）识别回滚并重新绑定，杜绝异纪元特征混入。
+- **有界资源与系统决策**：拼批时机只能由 `AdaptiveBatchScheduler` 依据帧预算、开卷槽位、等待批数与长短卷失衡度决定；一长百短回放下峰值保留内存与尾时延相对旧版均减半以上。
+- **幂等与确定性重放**：基于相同输入数据与契约配置重复执行特征提取、扫描架兜底仲裁或漂移评估，在任意列表排序与并发顺序下产出完全一致的结果；流式累加器支持 JSON 检查点导出与恢复。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线自足运行，不依赖第三方数值库、外部数据库服务或外网接口。
